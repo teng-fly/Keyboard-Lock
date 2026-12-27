@@ -1,0 +1,46 @@
+.DS_Store
+.build/
+dist/
+
+# Local logs and diagnostics
+*.log
+*.log.*
+*.ips
+*.crash
+*.dmp
+*.trace/
+Logs/
+logs/
+*.xcresult/
+
+# Signing keys, local credentials and profiles
+*.key
+*.pem
+*.p12
+*.pfx
+*.keychain
+*.keychain-db
+*.mobileprovision
+*.provisionprofile
+*.cer
+id_rsa
+id_ed25519
+.env
+.env.*
+!.env.example
+credentials.json
+secrets.json
+
+# Machine-specific settings and local builds
+xcuserdata/
+*.xcuserstate
+*.local.xcconfig
+*.local.plist
+.vscode/
+.idea/
+.swiftpm/
+DerivedData/
+*.app/
+*.dSYM/
+*.zip
+*.dmg
