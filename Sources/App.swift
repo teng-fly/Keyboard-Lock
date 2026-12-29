@@ -34,7 +34,7 @@ final class KeyWipe: NSObject, NSApplicationDelegate {
             self?.updateIcon()
             if let message { self?.showSettings(error: message) }
         }
-        if !UserDefaults.standard.bool(forKey: "introducedLocalMode") {
+        if !UserDefaults.standard.bool(forKey: "introducedKeyboardFilter") {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in self?.showSettings() }
         }
     }
@@ -107,10 +107,14 @@ final class KeyWipe: NSObject, NSApplicationDelegate {
         settings.refresh()
         settings.error = error
         panel.present(below: button, click: click)
-        if panel.isVisible { UserDefaults.standard.set(true, forKey: "introducedLocalMode") }
+        if panel.isVisible { UserDefaults.standard.set(true, forKey: "introducedKeyboardFilter") }
     }
 
     private func start() {
+        guard AXIsProcessTrusted() else {
+            showSettings()
+            return
+        }
         panel.orderOut(nil)
         session.start(duration: settings.duration)
         updateIcon()

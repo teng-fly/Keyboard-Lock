@@ -1,4 +1,6 @@
 import AppKit
+import Carbon.HIToolbox
+import IOKit.hidsystem
 import SwiftUI
 
 @main
@@ -37,25 +39,11 @@ struct Tests {
         timer.release(at: 12)
         precondition(timer.finished(at: 12.001))
 
-        for type: NSEvent.EventType in [.keyUp, .keyDown, .flagsChanged] {
-            precondition(KeyPolicy.suppress(type))
-        }
-        for type: NSEvent.EventType in [.leftMouseUp, .leftMouseDown, .mouseMoved, .rightMouseDown, .scrollWheel, .appKitDefined] {
-            precondition(!KeyPolicy.suppress(type))
-        }
-        let media = NSEvent.EventType.systemDefined
-        precondition(KeyPolicy.suppress(media, subtype: 8))
-        precondition(KeyPolicy.suppress(media, subtype: 10))
-        precondition(!KeyPolicy.suppress(media, subtype: 7))
-        precondition(!KeyPolicy.suppress(media, subtype: 11))
-        precondition(!KeyPolicy.suppress(media))
-        let filter = KeyboardFilter()
-        precondition(!filter.active)
-        filter.stop()
-        filter.stop()
-        precondition(!filter.active)
-        print("通过：时长、自动解锁、长按与取消、倒计时提示、按键和媒体键过滤、指针保留、重复清理。")
+        print("通过：时长、自动解锁、长按与取消、倒计时提示。")
 
+        testKeyPolicy()
+        testTapCoverage()
+        testFilterLifecycle()
         testPlacement()
         if CommandLine.arguments.contains("preview") { try previews() }
     }
@@ -144,13 +132,7 @@ struct Tests {
         let options = CleaningSession.cleaningOptions
         precondition(options.contains([.hideDock, .hideMenuBar, .disableProcessSwitching]))
         precondition(!options.contains(.disableForceQuit))
-        let filter = KeyboardFilter()
-        for _ in 1...3 {
-            precondition(filter.start() && filter.active)
-            filter.stop()
-            precondition(!filter.active)
-        }
-        print("通过：三次本地过滤启用和释放。")
+        try testKeyboardEvents()
         try render(CleaningHint(seconds: 68, holding: true, progress: 0.65).background(Color.black),
                    name: "held", appearance: NSAppearance(named: .darkAqua)!)
         let icon = KeyWipe.menuIcon()
@@ -202,5 +184,172 @@ struct Tests {
         let data = bitmap.representation(using: .png, properties: [:])!
         try data.write(to: URL(fileURLWithPath: ".build/\(name).png"))
         print(name, size)
+    }
+
+    static func testKeyPolicy() {
+        for type: CGEventType in [.keyUp, .keyDown, .flagsChanged] {
+            precondition(KeyPolicy.suppress(type.rawValue))
+        }
+        for type: CGEventType in [.leftMouseUp, .leftMouseDown, .mouseMoved, .rightMouseDown,
+                                  .otherMouseDown, .scrollWheel, .tapDisabledByTimeout, .tapDisabledByUserInput] {
+            precondition(!KeyPolicy.suppress(type.rawValue))
+        }
+        let system = UInt32(NX_SYSDEFINED)
+        precondition(!KeyPolicy.suppress(system))
+        for subtype in [NX_SUBTYPE_AUX_CONTROL_BUTTONS, NX_SUBTYPE_EJECT_KEY] {
+            precondition(KeyPolicy.suppress(system, subtype: subtype))
+        }
+        for subtype in [NX_SUBTYPE_AUX_MOUSE_BUTTONS, NX_SUBTYPE_POWER_KEY, NX_SUBTYPE_SLEEP_EVENT,
+                        NX_SUBTYPE_RESTART_EVENT, NX_SUBTYPE_SHUTDOWN_EVENT] {
+            precondition(!KeyPolicy.suppress(system, subtype: subtype))
+        }
+        print("通过：普通按键、修饰键、媒体键过滤，鼠标及电源管理事件放行。")
+    }
+
+    static func testTapCoverage() {
+        let types = [NX_KEYDOWN, NX_KEYUP, NX_FLAGSCHANGED, NX_SYSDEFINED]
+        let mask = types.reduce(CGEventMask(0)) { $0 | (CGEventMask(1) << $1) }
+        precondition(KeyPolicy.mask == mask)
+        let pid: pid_t = 123
+        var info = CGEventTapInformation()
+        info.tappingProcess = pid
+        info.enabled = true
+        info.eventsOfInterest = mask
+        info.options = .defaultTap
+        info.tapPoint = .cgSessionEventTap
+        func covers(_ candidate: CGEventTapInformation) -> Bool {
+            KeyPolicy.hasCoverage(candidate, at: .cgSessionEventTap, pid: pid)
+        }
+        precondition(covers(info))
+        for type in types {
+            var partial = info
+            partial.eventsOfInterest &= ~(CGEventMask(1) << type)
+            precondition(!covers(partial))
+        }
+        precondition(!KeyPolicy.hasCoverage(info, at: .cghidEventTap, pid: pid))
+        precondition(!KeyPolicy.hasCoverage(info, at: .cgSessionEventTap, pid: pid + 1))
+        info.processBeingTapped = pid
+        precondition(!covers(info))
+        info.processBeingTapped = 0
+        info.options = .listenOnly
+        precondition(!covers(info))
+        info.options = .defaultTap
+        info.enabled = false
+        precondition(!covers(info))
+        print("通过：拒绝不完整的事件掩码、错误进程或位置、单应用、只读及已停用的过滤器。")
+    }
+
+    @MainActor
+    private final class MockTap: KeyTap {
+        var enabled = true
+        var closeCount = 0
+
+        func close() {
+            enabled = false
+            closeCount += 1
+        }
+    }
+
+    static func testFilterLifecycle() {
+        var trusted = false
+        var secure = false
+        var attempts: [CGEventTapLocation] = []
+        var hid: MockTap?
+        var session: MockTap?
+        let filter = KeyboardFilter(trusted: { trusted }, secureInput: { secure }) { location in
+            attempts.append(location)
+            return location == .cghidEventTap ? hid : session
+        }
+        precondition(filter.start() == .permission && !filter.active)
+        trusted = true
+        secure = true
+        precondition(filter.start() == .secureInput && !filter.active && attempts.isEmpty)
+        secure = false
+        precondition(filter.start() == .unavailable && !filter.active)
+        precondition(attempts == [.cghidEventTap, .cgSessionEventTap])
+
+        let disabled = MockTap()
+        disabled.enabled = false
+        let fallback = MockTap()
+        hid = disabled
+        session = fallback
+        attempts.removeAll()
+        precondition(filter.start() == nil && filter.active)
+        precondition(filter.start() == nil && filter.active)
+        precondition(attempts == [.cghidEventTap, .cgSessionEventTap] && disabled.closeCount == 1)
+        fallback.enabled = false
+        precondition(!filter.active)
+
+        let restored = MockTap()
+        hid = restored
+        attempts.removeAll()
+        precondition(filter.start() == nil && filter.active)
+        precondition(attempts == [.cghidEventTap] && fallback.closeCount == 1)
+        secure = true
+        precondition(!filter.active)
+        precondition(filter.start() == .secureInput && restored.closeCount == 1)
+        secure = false
+        let revoked = MockTap()
+        hid = revoked
+        precondition(filter.start() == nil && filter.active)
+        trusted = false
+        precondition(!filter.active(at: ProcessInfo.processInfo.systemUptime + 2))
+        filter.stop()
+        precondition(revoked.closeCount == 1)
+        trusted = true
+        for _ in 1...3 {
+            let next = MockTap()
+            hid = next
+            precondition(filter.start() == nil && filter.active)
+            filter.stop()
+            filter.stop()
+            precondition(!filter.active && next.closeCount == 1)
+        }
+        print("通过：权限不足、安全输入、创建失败、回退、失效恢复与重复清理。")
+    }
+
+    // Exercise the callback's decision path with in-memory events only.
+    static func testKeyboardEvents() throws {
+        guard let source = CGEventSource(stateID: .privateState) else {
+            throw NSError(domain: "KeyWipeTests", code: 1, userInfo: [
+                NSLocalizedDescriptionKey: "离线事件测试需要可用的 macOS 图形会话。"
+            ])
+        }
+        let keys = [kVK_ANSI_A, kVK_Return, kVK_F1, kVK_F2, kVK_F3, kVK_F4, kVK_F5, kVK_F6,
+                    kVK_F7, kVK_F8, kVK_F9, kVK_F10, kVK_F11, kVK_F12]
+        for key in keys {
+            for down in [true, false] {
+                let event = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(key), keyDown: down)!
+                precondition(KeyPolicy.suppress(event.type, event: event))
+                event.flags = [.maskCommand, .maskAlternate, .maskShift, .maskControl, .maskSecondaryFn]
+                precondition(KeyPolicy.suppress(event.type, event: event))
+                if down {
+                    event.setIntegerValueField(.keyboardEventAutorepeat, value: 1)
+                    precondition(KeyPolicy.suppress(event.type, event: event))
+                }
+            }
+        }
+        let fn = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(kVK_Function), keyDown: true)!
+        fn.type = .flagsChanged
+        for flags: CGEventFlags in [.maskSecondaryFn, []] {
+            fn.flags = flags
+            precondition(KeyPolicy.suppress(fn.type, event: fn))
+        }
+        let media = [NX_KEYTYPE_SOUND_UP, NX_KEYTYPE_SOUND_DOWN, NX_KEYTYPE_MUTE,
+                     NX_KEYTYPE_BRIGHTNESS_UP, NX_KEYTYPE_BRIGHTNESS_DOWN,
+                     NX_KEYTYPE_ILLUMINATION_UP, NX_KEYTYPE_ILLUMINATION_DOWN, NX_KEYTYPE_PLAY,
+                     NX_KEYTYPE_PREVIOUS, NX_KEYTYPE_NEXT, NX_KEYTYPE_FAST, NX_KEYTYPE_REWIND]
+        for code in media {
+            // NX key down, auto-repeat and key up, packed in the low 16 bits of data1.
+            for state in [0x0A00, 0x0A01, 0x0B00] {
+                let event = NSEvent.otherEvent(with: .systemDefined, location: .zero,
+                    modifierFlags: .init(rawValue: UInt(state)), timestamp: 0, windowNumber: 0,
+                    context: nil, subtype: Int16(NX_SUBTYPE_AUX_CONTROL_BUTTONS),
+                    data1: (Int(code) << 16) | state, data2: -1)!.cgEvent!
+                precondition(event.type.rawValue == UInt32(NX_SYSDEFINED))
+                precondition(KeyPolicy.suppress(event.type, event: event))
+            }
+        }
+        print("通过：离线模拟普通键、F1–F12、Fn、音量、静音、屏幕亮度、键盘背光和播放键。")
     }
 }

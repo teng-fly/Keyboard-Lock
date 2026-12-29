@@ -40,8 +40,12 @@ final class CleaningSession: NSObject {
 
     func start(duration: CleaningDuration) {
         guard !running else { return }
-        guard !NSScreen.screens.isEmpty, filter.start() else {
-            onFinish?("未能启动清洁，请重试。")
+        guard !NSScreen.screens.isEmpty else {
+            onFinish?("没有可用的显示器，请重试。")
+            return
+        }
+        if let failure = filter.start() {
+            onFinish?(failure.rawValue)
             return
         }
         countdown = Countdown(duration: duration, now: now)
@@ -91,7 +95,12 @@ final class CleaningSession: NSObject {
 
     @objc private func tick() {
         guard running else { return }
+        // Fail visibly if macOS disables the filter or secure input takes over.
         let time = now
+        guard filter.active(at: time) else {
+            stop(error: KeyboardFilter.Failure.interrupted.rawValue)
+            return
+        }
         let focused = NSApp.isActive && curtains.contains { $0.isKeyWindow && $0.isVisible }
         if let deadline = activationDeadline {
             guard focused else {

@@ -1,5 +1,6 @@
 import SwiftUI
 import ServiceManagement
+@preconcurrency import ApplicationServices
 
 @MainActor
 final class Settings: ObservableObject {
@@ -7,6 +8,10 @@ final class Settings: ObservableObject {
         didSet { UserDefaults.standard.set(duration.rawValue, forKey: "seconds") }
     }
     @Published var launchAtLogin = false
+    @Published var accessGranted = false {
+        didSet { if accessGranted != oldValue { needsLayout?() } }
+    }
+    private var requestedAccess = false
     @Published var error: String? {
         didSet { needsLayout?() }
     }
@@ -19,6 +24,21 @@ final class Settings: ObservableObject {
 
     func refresh() {
         launchAtLogin = SMAppService.mainApp.status == .enabled
+        accessGranted = AXIsProcessTrusted()
+    }
+
+    func requestAccess() {
+        refresh()
+        guard !accessGranted else { error = nil; return }
+        // Only prompt after a deliberate click on the permissions button.
+        if !requestedAccess {
+            requestedAccess = true
+            let prompt = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
+            _ = AXIsProcessTrustedWithOptions([prompt: true] as CFDictionary)
+        } else if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+            NSWorkspace.shared.open(url)
+        }
+        error = "请在「隐私与安全 → 辅助功能」中开启键盘清洁锁，必要时退出并重新打开。"
     }
 
     func setLogin(_ enabled: Bool) {
@@ -83,8 +103,14 @@ struct SettingsView: View {
                     .font(.callout).fixedSize(horizontal: false, vertical: true)
             }
 
-            Button(action: settings.start) {
-                Label("开始清洁", systemImage: "lock.fill")
+            Button(action: {
+                if settings.accessGranted { settings.start() } else { settings.requestAccess() }
+            }) {
+                if settings.accessGranted {
+                    Label("开始清洁", systemImage: "lock.fill")
+                } else {
+                    Label("设置辅助功能", systemImage: "hand.raised.fill")
+                }
             }
             .buttonStyle(ActionStyle())
 
@@ -119,7 +145,9 @@ struct SettingsView: View {
             }
             instruction(symbol: "computermouse.fill", title: "提前解锁",
                         message: "长按鼠标左键或触控板 2 秒。")
-            Text("清洁时显示纯黑画面，不触发系统锁屏。按键仅在本窗口内处理，无需访问其他应用。")
+            Text(settings.accessGranted
+                 ? "清洁时拦截功能键、音量键和亮度键，不记录按键。电源键和触控 ID 仍可能响应。"
+                 : "拦截功能键、音量键和亮度键需要「辅助功能」权限。仅在清洁时拦截，不记录按键。")
                 .font(.system(size: 12)).lineSpacing(2).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         }
